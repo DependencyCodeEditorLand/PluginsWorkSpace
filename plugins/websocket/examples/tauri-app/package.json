@@ -11,7 +11,7 @@
   "devDependencies": {
     "@tauri-apps/cli": "2.13.0",
     "typescript": "^7.0.2",
-    "vite": "^8.2.0"
+    "vite": "^8.2.2"
   },
   "dependencies": {
     "tauri-plugin-websocket-api": "link:..\\.."
