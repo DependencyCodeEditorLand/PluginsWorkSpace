@@ -115,10 +115,9 @@ impl Builder {
     /// thread; the workbench loads thousands of modules, so the accept loop now dispatches to
     /// workers and responses run concurrently.
     ///
-    /// # Panics
-    ///
-    /// Panics on the background thread if the server fails to bind to `host:port`. A failed
-    /// response write is logged and the worker continues.
+    /// A bind failure on the background thread is logged to stderr (best-effort) and stops the
+    /// accept loop instead of panicking the host process. A failed response write is logged and
+    /// the worker continues.
     pub fn build<R: Runtime>(mut self) -> TauriPlugin<R> {
         let port = self.port;
         let host = self.host.unwrap_or("localhost".to_string());
@@ -129,8 +128,18 @@ impl Builder {
                 let asset_resolver = Arc::new(app.asset_resolver());
                 let on_request = Arc::new(on_request);
                 std::thread::spawn(move || {
-                    let server =
-                        Server::http(format!("{host}:{port}")).expect("Unable to spawn server");
+                    let server = match Server::http(format!("{host}:{port}")) {
+                        Ok(server) => server,
+                        Err(error) => {
+                            let _ = std::io::Write::write_fmt(
+                                &mut std::io::stderr(),
+                                std::format_args!(
+                                    "[localhost] Unable to spawn server on {host}:{port}: {error}\n"
+                                ),
+                            );
+                            return;
+                        }
+                    };
                     let (sender, receiver) =
                         mpsc::channel::<tiny_http::Request>();
                     let receiver = Arc::new(Mutex::new(receiver));
