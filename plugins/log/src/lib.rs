@@ -37,7 +37,10 @@ use time::{OffsetDateTime, macros::format_description};
 pub use fern;
 pub use log;
 
+mod best_effort;
 mod commands;
+
+use self::best_effort::BestEffortWriter;
 
 /// The log target prefix used for log records emitted through the JavaScript `trace`/`debug`/`info`/`warn`/`error`
 /// bindings, optionally followed by `::{location}` when the caller's source location could be determined.
@@ -60,31 +63,6 @@ const DEFAULT_LOG_TARGETS: [Target; 2] = [
 ];
 const LOG_DATE_FORMAT: &[time::format_description::FormatItem<'_>] =
     format_description!("[year]-[month]-[day]_[hour]-[minute]-[second]");
-
-/// Writer adapter that treats a closed or broken stdio pipe as a dropped
-/// record instead of an error.
-///
-/// `fern`'s built-in `Stdout`/`Stderr` outputs retry the failed record on
-/// stderr and panic when that fallback write fails too. A GUI application
-/// whose launcher closed the inherited stdout/stderr handles would then abort
-/// on its next log record (`panic = "abort"`). Console logging is
-/// best-effort: swallow the write error and let the remaining targets keep the
-/// record.
-struct BestEffortWriter<W>(W);
-
-impl<W: Write> Write for BestEffortWriter<W> {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        match self.0.write(buf) {
-            Ok(written) => Ok(written),
-            Err(_) => Ok(buf.len()),
-        }
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        let _ = self.0.flush();
-        Ok(())
-    }
-}
 
 /// The error type returned by this plugin's fallible operations.
 #[derive(Debug, thiserror::Error)]

@@ -12,14 +12,16 @@
 )]
 
 use std::collections::HashMap;
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::Arc;
 
 use http::Uri;
 use tauri::{
     Runtime,
     plugin::{Builder as PluginBuilder, TauriPlugin},
 };
-use tiny_http::{Header, Response as HttpResponse, Server};
+use tiny_http::{Header, Response as HttpResponse};
+
+mod pool;
 
 /// An incoming HTTP request received by the localhost server, passed to the
 /// [`Builder::on_request`] hook.
@@ -117,7 +119,7 @@ impl Builder {
     ///
     /// A bind failure on the background thread is logged to stderr (best-effort) and stops the
     /// accept loop instead of panicking the host process. A failed response write is logged and
-    /// the worker continues.
+    /// the worker continues. The accept loop and worker pool live in `pool.rs`.
     pub fn build<R: Runtime>(mut self) -> TauriPlugin<R> {
         let port = self.port;
         let host = self.host.unwrap_or("localhost".to_string());
@@ -128,93 +130,48 @@ impl Builder {
                 let asset_resolver = Arc::new(app.asset_resolver());
                 let on_request = Arc::new(on_request);
                 std::thread::spawn(move || {
-                    let server = match Server::http(format!("{host}:{port}")) {
-                        Ok(server) => server,
-                        Err(error) => {
-                            let _ = std::io::Write::write_fmt(
-                                &mut std::io::stderr(),
-                                std::format_args!(
-                                    "[localhost] Unable to spawn server on {host}:{port}: {error}\n"
-                                ),
-                            );
-                            return;
-                        }
-                    };
-                    let (sender, receiver) =
-                        mpsc::channel::<tiny_http::Request>();
-                    let receiver = Arc::new(Mutex::new(receiver));
-                    let workers = std::thread::available_parallelism()
-                        .map(|count| count.get())
-                        .unwrap_or(4)
-                        .clamp(4, 16);
+                    pool::serve(&host, port, move |req| {
+                        let path = req
+                            .url()
+                            .parse::<Uri>()
+                            .map(|uri| uri.path().into())
+                            .unwrap_or_else(|_| req.url().into());
 
-                    for _ in 0..workers {
-                        let receiver = Arc::clone(&receiver);
-                        let asset_resolver = Arc::clone(&asset_resolver);
-                        let on_request = Arc::clone(&on_request);
-                        std::thread::spawn(move || loop {
-                            let req = {
-                                let guard = match receiver.lock() {
-                                    Ok(guard) => guard,
-                                    Err(poisoned) => poisoned.into_inner(),
-                                };
-                                match guard.recv() {
-                                    Ok(req) => req,
-                                    Err(_) => break,
-                                }
+                        #[allow(unused_mut)]
+                        if let Some(mut asset) = asset_resolver.get(path) {
+                            let request = Request {
+                                url: req.url().into(),
                             };
-                            let path = req
-                                .url()
-                                .parse::<Uri>()
-                                .map(|uri| uri.path().into())
-                                .unwrap_or_else(|_| req.url().into());
+                            let mut response = Response {
+                                headers: Default::default(),
+                            };
 
-                            #[allow(unused_mut)]
-                            if let Some(mut asset) = asset_resolver.get(path) {
-                                let request = Request {
-                                    url: req.url().into(),
-                                };
-                                let mut response = Response {
-                                    headers: Default::default(),
-                                };
-
-                                response.add_header("Content-Type", asset.mime_type);
-                                if let Some(csp) = asset.csp_header {
-                                    response
-                                        .headers
-                                        .insert("Content-Security-Policy".into(), csp);
-                                }
-
+                            response.add_header("Content-Type", asset.mime_type);
+                            if let Some(csp) = asset.csp_header {
                                 response
                                     .headers
-                                    .insert("Cache-Control".into(), "no-cache".into());
+                                    .insert("Content-Security-Policy".into(), csp);
+                            }
 
-                                if let Some(on_request) = on_request.as_ref() {
-                                    on_request(&request, &mut response);
-                                }
+                            response
+                                .headers
+                                .insert("Cache-Control".into(), "no-cache".into());
 
-                                let mut resp = HttpResponse::from_data(asset.bytes);
-                                for (header, value) in response.headers {
-                                    if let Ok(h) =
-                                        Header::from_bytes(header.as_bytes(), value)
-                                    {
-                                        resp.add_header(h);
-                                    }
-                                }
-                                if let Err(error) = req.respond(resp) {
-                                    log::warn!(
-                                        "localhost: failed to send asset response: {error}"
-                                    );
+                            if let Some(on_request) = on_request.as_ref() {
+                                on_request(&request, &mut response);
+                            }
+
+                            let mut resp = HttpResponse::from_data(asset.bytes);
+                            for (header, value) in response.headers {
+                                if let Ok(h) = Header::from_bytes(header.as_bytes(), value) {
+                                    resp.add_header(h);
                                 }
                             }
-                        });
-                    }
-
-                    for req in server.incoming_requests() {
-                        if sender.send(req).is_err() {
-                            break;
+                            if let Err(error) = req.respond(resp) {
+                                log::warn!("localhost: failed to send asset response: {error}");
+                            }
                         }
-                    }
+                    });
                 });
                 Ok(())
             })
